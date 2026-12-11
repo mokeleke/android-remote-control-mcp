@@ -1,0 +1,34 @@
+name: Fix PR ktlint spacing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/mcp-read-only-tool-annotations
+          fetch-depth: 0
+      - name: Remove extra blank line
+        shell: python
+        run: |
+          from pathlib import Path
+          p = Path("app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp/mcp/tools/LoggedToolRegistration.kt")
+          s = p.read_text()
+          old = '    }\n\n\n/** The text of the answer'
+          new = '    }\n\n/** The text of the answer'
+          assert old in s
+          p.write_text(s.replace(old, new, 1))
+      - name: Commit and push
+        run: |
+          git diff --check
+          git config user.name "mokeleke"
+          git config user.email "326542756+mokeleke@users.noreply.github.com"
+          git add app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp/mcp/tools/LoggedToolRegistration.kt
+          git commit -m "style: fix ktlint spacing"
+          git push origin HEAD:fix/mcp-read-only-tool-annotations
