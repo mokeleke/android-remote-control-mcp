@@ -1,15 +1,18 @@
 package com.danielealbano.androidremotecontrolmcp.mcp.tools
 
+import com.danielealbano.androidremotecontrolmcp.R
 import com.danielealbano.androidremotecontrolmcp.data.model.ServerLogEntry
 import com.danielealbano.androidremotecontrolmcp.data.repository.ServerLogRepository
 import com.danielealbano.androidremotecontrolmcp.mcp.InFlightToolCalls
 import com.danielealbano.androidremotecontrolmcp.mcp.McpCaller
+import com.danielealbano.androidremotecontrolmcp.utils.uiText
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.shared.currentRequestHandlerExtra
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.RequestId
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import io.modelcontextprotocol.kotlin.sdk.types.ToolAnnotations
 import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -22,14 +25,39 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val NANOS_PER_MILLI = 1_000_000L
-private const val FAILED_MARKER = "failed"
-private const val CANCELLED_MARKER = "cancelled"
+private val FAILED_MARKER = uiText(R.string.log_tool_call_failed)
+private val CANCELLED_MARKER = uiText(R.string.log_tool_call_cancelled)
 
 // The states of a call in cancellableToolHandler: its tool runs, ended without a client cancellation (returned,
 // failed, or its request was cancelled), or was cancelled by the client
 private const val RUNNING = 0
 private const val ENDED = 1
 private const val CANCELLED_BY_CLIENT = 2
+
+private val readOnlyLocalTools =
+    setOf(
+        "get_screen_state",
+        "find_nodes",
+        "get_node_details",
+        "wait_for_node",
+        "wait_for_idle",
+        "get_clipboard",
+        "list_storage_locations",
+        "list_files",
+        "read_file",
+        "list_apps",
+    )
+
+private fun annotationsFor(toolName: String): ToolAnnotations? =
+    if (toolName in readOnlyLocalTools) {
+        ToolAnnotations(
+            readOnlyHint = true,
+            destructiveHint = false,
+            openWorldHint = false,
+        )
+    } else {
+        null
+    }
 
 /** The text of the answer to a call the client cancelled with `notifications/cancelled` (the client ignores it). */
 internal const val CANCELLED_BY_CLIENT_MESSAGE = "The client cancelled this tool call"
@@ -100,7 +128,7 @@ internal fun cancellableToolHandler(
  * answer is [CANCELLED_BY_CLIENT_RESULT]). Parameters and free-form error text are NEVER logged
  * (tool errors can echo device-derived data such as URLs). try/finally keeps the wrapper fully
  * transparent — NO exception is caught (and no linting suppression is needed). [toolUsageRecorder]
- * is told of each call logged with the empty marker, after the log entry; its failures, like the
+ * is told of each call logged with no marker, after the log entry; its failures, like the
  * indicator's, never change the call.
  */
 internal fun loggedToolHandler(
@@ -125,7 +153,7 @@ internal fun loggedToolHandler(
                 when {
                     !currentCoroutineContext().isActive || result === CANCELLED_BY_CLIENT_RESULT -> CANCELLED_MARKER
                     result == null || result.isError == true -> FAILED_MARKER
-                    else -> ""
+                    else -> null
                 }
             serverLog.log(
                 type = ServerLogEntry.Type.TOOL_CALL,
@@ -133,7 +161,7 @@ internal fun loggedToolHandler(
                 toolName = toolName,
                 durationMs = (System.nanoTime() - startNs) / NANOS_PER_MILLI,
             )
-            if (marker.isEmpty()) runCatching { toolUsageRecorder.onToolCallSucceeded() }
+            if (marker == null) runCatching { toolUsageRecorder.onToolCallSucceeded() }
         }
     }
 
@@ -183,7 +211,12 @@ class LoggedToolRegistrar internal constructor(
         handler: suspend (CallToolRequest) -> CallToolResult,
     ) {
         val cancellable = cancellableToolHandler(inFlightToolCalls, currentRequestId, handler)
-        server.addTool(name = name, description = description, inputSchema = inputSchema) { request ->
+        server.addTool(
+            name = name,
+            description = description,
+            inputSchema = inputSchema,
+            toolAnnotations = annotationsFor(toolName),
+        ) { request ->
             // The caller is bound to this request's session, whether the session runs the call inline or launches it
             val caller = inFlightToolCalls.callerOf(sessionId)
             // Logging outermost: withContext refuses to start in a cancelled request, which is still logged then
