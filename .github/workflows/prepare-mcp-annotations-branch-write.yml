@@ -1,0 +1,137 @@
+name: Prepare MCP annotations branch
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Start from upstream main
+        run: |
+          git remote add upstream https://github.com/danielealbano/android-remote-control-mcp.git
+          git fetch upstream main
+          git checkout -B fix/mcp-read-only-tool-annotations upstream/main
+
+      - name: Apply source and tests
+        shell: python
+        run: |
+          from pathlib import Path
+
+          p = Path("app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp/mcp/tools/LoggedToolRegistration.kt")
+          s = p.read_text()
+          s = s.replace(
+              "import io.modelcontextprotocol.kotlin.sdk.types.TextContent\nimport io.modelcontextprotocol.kotlin.sdk.types.ToolSchema",
+              "import io.modelcontextprotocol.kotlin.sdk.types.TextContent\nimport io.modelcontextprotocol.kotlin.sdk.types.ToolAnnotations\nimport io.modelcontextprotocol.kotlin.sdk.types.ToolSchema",
+              1,
+          )
+          marker = "private const val RUNNING = 0\nprivate const val ENDED = 1\nprivate const val CANCELLED_BY_CLIENT = 2"
+          block = marker + """\n
+          private val readOnlyLocalTools =
+              setOf(
+                  "get_screen_state",
+                  "find_nodes",
+                  "get_node_details",
+                  "wait_for_node",
+                  "wait_for_idle",
+                  "get_clipboard",
+                  "list_storage_locations",
+                  "list_files",
+                  "read_file",
+                  "list_apps",
+              )
+
+          private fun annotationsFor(toolName: String): ToolAnnotations? =
+              if (toolName in readOnlyLocalTools) {
+                  ToolAnnotations(
+                      readOnlyHint = true,
+                      destructiveHint = false,
+                      openWorldHint = false,
+                  )
+              } else {
+                  null
+              }
+          """
+          assert marker in s
+          s = s.replace(marker, block, 1)
+          old = "        server.addTool(name = name, description = description, inputSchema = inputSchema) { request ->"
+          new = """        server.addTool(
+                      name = name,
+                      description = description,
+                      inputSchema = inputSchema,
+                      toolAnnotations = annotationsFor(toolName),
+                  ) { request ->"""
+          assert old in s
+          s = s.replace(old, new, 1)
+          p.write_text(s)
+
+          p = Path("app/src/test/kotlin/com/danielealbano/androidremotecontrolmcp/mcp/tools/LoggedToolRegistrarTest.kt")
+          s = p.read_text()
+          s = s.replace(
+              "import org.junit.jupiter.api.Assertions.assertEquals",
+              "import org.junit.jupiter.api.Assertions.assertEquals\nimport org.junit.jupiter.api.Assertions.assertNull",
+              1,
+          )
+          old = """    private fun register(
+                  usageRecorder: ToolUsageRecorder = ToolUsageRecorder.NONE,
+                  tool: ToolHandler,
+              ): ToolHandler {
+                  LoggedToolRegistrar(sdk, serverLog, ToolCallIndicator.NONE, calls, usageRecorder) { requestId }
+                      .addTool("tap", "android_tap", "taps", ToolSchema(), tool)
+                  val registered = sdk.tools.getValue("android_tap").handler
+                  return { registered(connection, it) }
+              }"""
+          new = """    private fun register(
+                  usageRecorder: ToolUsageRecorder = ToolUsageRecorder.NONE,
+                  toolName: String = "tap",
+                  name: String = "android_tap",
+                  tool: ToolHandler,
+              ): ToolHandler {
+                  LoggedToolRegistrar(sdk, serverLog, ToolCallIndicator.NONE, calls, usageRecorder) { requestId }
+                      .addTool(toolName, name, "$toolName tool", ToolSchema(), tool)
+                  val registered = sdk.tools.getValue(name).handler
+                  return { registered(connection, it) }
+              }"""
+          assert old in s
+          s = s.replace(old, new, 1)
+          marker = """    private companion object {
+                  const val SESSION_ID = "session-1"
+              }"""
+          tests = """    @Test
+              fun `read-only tools advertise MCP annotations`() {
+                  register(toolName = "get_screen_state", name = "android_get_screen_state") { ok }
+                  val annotations = sdk.tools.getValue("android_get_screen_state").tool.annotations
+
+                  assertEquals(true, annotations?.readOnlyHint)
+                  assertEquals(false, annotations?.destructiveHint)
+                  assertEquals(false, annotations?.openWorldHint)
+              }
+
+              @Test
+              fun `state-changing tools keep the SDK default annotations`() {
+                  register { ok }
+
+                  assertNull(sdk.tools.getValue("android_tap").tool.annotations)
+              }
+
+          """ + marker
+          assert marker in s
+          s = s.replace(marker, tests, 1)
+          p.write_text(s)
+
+      - name: Commit branch
+        run: |
+          git diff --check
+          git config user.name "mokeleke"
+          git config user.email "326542756+mokeleke@users.noreply.github.com"
+          git add app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp/mcp/tools/LoggedToolRegistration.kt
+          git add app/src/test/kotlin/com/danielealbano/androidremotecontrolmcp/mcp/tools/LoggedToolRegistrarTest.kt
+          git commit -m "fix: annotate read-only MCP tools"
+          git push origin HEAD:refs/heads/fix/mcp-read-only-tool-annotations
