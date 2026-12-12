@@ -1,0 +1,195 @@
+name: Build Gemini runtime test v3
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/gemini-runtime-test-v3.yml'
+
+permissions:
+  contents: read
+
+env:
+  CLOUDFLARED_GO_VERSION: '1.27.3'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v6
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Apply patches
+        shell: python
+        run: |
+          from pathlib import Path
+
+          def replace_once(text, old, new):
+              assert text.count(old) == 1, f'Expected exactly one patch anchor: {old!r}'
+              return text.replace(old, new, 1)
+
+          root = Path('app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp')
+          p = root / 'mcp/tools/LoggedToolRegistration.kt'
+          s = p.read_text()
+          s = replace_once(s,
+              'import io.modelcontextprotocol.kotlin.sdk.types.TextContent\nimport io.modelcontextprotocol.kotlin.sdk.types.ToolSchema',
+              'import io.modelcontextprotocol.kotlin.sdk.types.TextContent\nimport io.modelcontextprotocol.kotlin.sdk.types.ToolAnnotations\nimport io.modelcontextprotocol.kotlin.sdk.types.ToolSchema')
+          marker = 'private const val RUNNING = 0\nprivate const val ENDED = 1\nprivate const val CANCELLED_BY_CLIENT = 2'
+          addition = marker + '''\n
+          private val READ_ONLY_LOCAL_TOOLS =
+              setOf(
+                  "get_screen_state",
+                  "find_nodes",
+                  "get_node_details",
+                  "wait_for_node",
+                  "wait_for_idle",
+                  "get_clipboard",
+                  "list_storage_locations",
+                  "list_files",
+                  "read_file",
+                  "list_apps",
+              )
+
+          private fun annotationsFor(toolName: String): ToolAnnotations? =
+              if (toolName in READ_ONLY_LOCAL_TOOLS) {
+                  ToolAnnotations(
+                      readOnlyHint = true,
+                      destructiveHint = false,
+                      openWorldHint = false,
+                  )
+              } else {
+                  null
+              }
+          '''
+          s = replace_once(s, marker, addition)
+          old = '        server.addTool(name = name, description = description, inputSchema = inputSchema) { request ->'
+          new = '''        server.addTool(
+                      name = name,
+                      description = description,
+                      inputSchema = inputSchema,
+                      toolAnnotations = annotationsFor(toolName),
+                  ) { request ->'''
+          s = replace_once(s, old, new)
+          p.write_text(s)
+
+          p = root / 'ui/MainActivity.kt'
+          s = p.read_text()
+          s = replace_once(s, 'import android.Manifest\n',
+              'import android.Manifest\n'
+              'import android.util.Log\n'
+              'import com.danielealbano.androidremotecontrolmcp.BuildConfig\n'
+              'import com.danielealbano.androidremotecontrolmcp.data.repository.SettingsRepository\n'
+              'import com.danielealbano.androidremotecontrolmcp.data.model.BindingAddress\n'
+              'import com.danielealbano.androidremotecontrolmcp.data.model.CloudflareTunnelMode\n'
+              'import com.danielealbano.androidremotecontrolmcp.data.model.TunnelProviderType\n'
+              'import javax.inject.Inject\n'
+              'import kotlinx.coroutines.CancellationException\n')
+          s = replace_once(s, '    private val viewModel: MainViewModel by viewModels()\n',
+              '''    private val viewModel: MainViewModel by viewModels()
+              @Inject lateinit var testSettingsRepository: SettingsRepository
+              private var testStartupRequested = false
+          ''')
+          marker = '    override fun onStop() {\n'
+          new = '''    override fun onPostResume() {
+                  super.onPostResume()
+                  if (!BuildConfig.DEBUG || testStartupRequested) return
+                  testStartupRequested = true
+                  lifecycleScope.launch {
+                      try {
+                          val repo = testSettingsRepository
+                          repo.ensureAuthModelMigrated()
+                          val config = repo.getServerConfig()
+                          if (!config.oauthEnabled && !(config.bearerTokenEnabled && config.bearerToken.isNotBlank())) {
+                              Log.e("MCP:RuntimeTest", "Startup refused: no enabled authentication")
+                              testStartupRequested = false
+                              return@launch
+                          }
+                          repo.updatePort(8081)
+                          repo.updateBindingAddress(BindingAddress.LOCALHOST)
+                          repo.updateTunnelLocalPort(8081)
+                          repo.updateHttpsEnabled(false)
+                          repo.updateTunnelProvider(TunnelProviderType.CLOUDFLARE)
+                          repo.updateCloudflareTunnelMode(CloudflareTunnelMode.FREE)
+                          if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                              repo.updateTunnelEnabled(true)
+                              if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                  viewModel.startServer(this@MainActivity)
+                                  Log.i("MCP:RuntimeTest", "Foreground service start requested")
+                              } else {
+                                  testStartupRequested = false
+                              }
+                          } else {
+                              testStartupRequested = false
+                          }
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          testStartupRequested = false
+                          Log.e("MCP:RuntimeTest", "Foreground startup failed", e)
+                      }
+                  }
+              }
+
+          ''' + marker
+          s = replace_once(s, marker, new)
+          p.write_text(s)
+
+          p = Path('app/src/main/res/values/strings.xml')
+          s = p.read_text()
+          s = replace_once(s, '<string name="app_name">Android Remote Control MCP</string>',
+              '<string name="app_name">Android MCP TEST</string>')
+          p.write_text(s)
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.CLOUDFLARED_GO_VERSION }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Compile native dependencies
+        run: |
+          make compile-cloudflared
+          make compile-ngrok-native
+        env:
+          JAVA_11_HOME: ${{ env.JAVA_HOME }}
+          JAVA_17_HOME: ${{ env.JAVA_HOME }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Build GMS debug APK
+        run: ./gradlew assembleGmsDebug
+
+      - name: Verify patches
+        run: |
+          grep -n 'toolAnnotations = annotationsFor(toolName)' app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp/mcp/tools/LoggedToolRegistration.kt
+          grep -n 'override fun onPostResume()' app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp/ui/MainActivity.kt
+          grep -n 'updatePort(8081)' app/src/main/kotlin/com/danielealbano/androidremotecontrolmcp/ui/MainActivity.kt
+          grep -n 'Android MCP TEST' app/src/main/res/values/strings.xml
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-remote-control-mcp-gemini-runtime-test-v3-gms-debug
+          path: app/build/outputs/apk/gms/debug/app-gms-debug.apk
+          retention-days: 7
